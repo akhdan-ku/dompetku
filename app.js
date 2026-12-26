@@ -92,8 +92,25 @@ function esc(s) {
     .replace(/"/g, '&quot;');
 }
 
+function getAllCategories() {
+  const custom = (state.data.categories || []).map(c => ({
+    id: c.id,
+    nama: c.nama,
+    jenis: c.jenis || 'keluar',
+    ikon: c.ikon || 'label',
+    bg: 'bg-secondary-container',
+    fg: 'text-primary',
+    hex: c.warna || '#0B6B4F',
+    custom: true
+  }));
+  const map = new Map();
+  CATEGORIES.forEach(c => map.set(c.id, c));
+  custom.forEach(c => { if (!map.has(c.id)) map.set(c.id, c); });
+  return Array.from(map.values());
+}
+
 function getCat(id) {
-  return CATEGORIES.find(c => c.id === id) || CATEGORIES[5];
+  return getAllCategories().find(c => c.id === id) || CATEGORIES[5];
 }
 
 /* ================= FORMAT & TANGGAL WIB ================= */
@@ -104,9 +121,48 @@ function formatRp(n) {
   return (num < 0 ? '-Rp' : 'Rp') + abs;
 }
 
+function parseRupiahInput(val) {
+  const digits = String(val == null ? '' : val).replace(/\D/g, '');
+  return digits ? Math.round(Number(digits)) : 0;
+}
+
+function formatInputDigits(n) {
+  const digits = String(n == null ? '' : n).replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.replace(/^0+(?=\d)/, '').replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+window.formatRupiahInput = function (el) {
+  if (!el) return;
+  const raw = el.value;
+  const selStart = el.selectionStart || raw.length;
+  const digitsBefore = raw.slice(0, selStart).replace(/\D/g, '').length;
+  const formatted = formatInputDigits(raw);
+  el.value = formatted;
+  let pos = 0;
+  let seen = 0;
+  while (pos < formatted.length && seen < digitsBefore) {
+    if (/\d/.test(formatted[pos])) seen++;
+    pos++;
+  }
+  try { el.setSelectionRange(pos, pos); } catch (e) {}
+};
+
 function todayWIB(offsetDays = 0) {
   const now = new Date(Date.now() + offsetDays * 86400000);
   return new Intl.DateTimeFormat('en-CA', { timeZone: CONFIG.TZ }).format(now);
+}
+
+function addDaysISO(iso, days) {
+  const d = new Date(String(iso).slice(0, 10) + 'T12:00:00+07:00');
+  d.setDate(d.getDate() + days);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: CONFIG.TZ }).format(d);
+}
+
+function diffDaysISO(startIso, endIso) {
+  const a = new Date(String(startIso).slice(0, 10) + 'T12:00:00+07:00').getTime();
+  const b = new Date(String(endIso).slice(0, 10) + 'T12:00:00+07:00').getTime();
+  return Math.round((b - a) / 86400000);
 }
 
 function formatDateID(iso) {
@@ -257,21 +313,94 @@ function computeMetrics() {
   });
   const currentSavingsGrowth = savingsHistory.length ? savingsHistory[savingsHistory.length - 1].growthPct : 0;
 
-  const monthlyBudget = Number(state.data.settings?.batas_bulanan || 4500000);
-  const remainingBudget = monthlyBudget - monthExpense;
-  const budgetPct = monthlyBudget > 0 ? Math.round((monthExpense / monthlyBudget) * 100) : 0;
-
-  const todayDate = new Date(todayWIB(0) + 'T00:00:00+07:00');
+  const todayIso = todayWIB(0);
+  const todayDate = new Date(todayIso + 'T12:00:00+07:00');
   const lastDay = new Date(todayDate.getFullYear(), todayDate.getMonth() + 1, 0).getDate();
-  const daysLeft = Math.max(1, lastDay - todayDate.getDate() + 1);
+  const s = state.data.settings || {};
+  const budgetTemplate = s.budget_template || 'bulanan';
+  const monthlyBudget = Number(s.batas_periode || s.batas_bulanan || 4500000);
+
+  let activeStart = `${monthPrefix}-01`;
+  let activeEnd = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
+  if (budgetTemplate === 'harian') {
+    activeStart = todayIso;
+    activeEnd = todayIso;
+  } else if (budgetTemplate === 'mingguan' || budgetTemplate === 'kustom') {
+    const baseStart = s.budget_mulai ? String(s.budget_mulai).slice(0, 10) : todayIso;
+    const baseEnd = s.budget_selesai ? String(s.budget_selesai).slice(0, 10) : addDaysISO(baseStart, budgetTemplate === 'mingguan' ? 6 : 29);
+    const dur = Math.max(1, diffDaysISO(baseStart, baseEnd) + 1);
+    activeStart = baseStart;
+    activeEnd = addDaysISO(activeStart, dur - 1);
+    while (todayIso > activeEnd) {
+      activeStart = addDaysISO(activeEnd, 1);
+      activeEnd = addDaysISO(activeStart, dur - 1);
+    }
+  } else if (s.budget_mulai && s.budget_selesai) {
+    // bulanan default reset tiap tanggal 1, kecuali user set tanggal khusus
+    const baseStart = String(s.budget_mulai).slice(0, 10);
+    const baseEnd = String(s.budget_selesai).slice(0, 10);
+    const dur = Math.max(1, diffDaysISO(baseStart, baseEnd) + 1);
+    activeStart = baseStart;
+    activeEnd = addDaysISO(activeStart, dur - 1);
+    while (todayIso > activeEnd) {
+      activeStart = addDaysISO(activeEnd, 1);
+      activeEnd = addDaysISO(activeStart, dur - 1);
+    }
+  }
+
+  const totalDays = Math.max(1, diffDaysISO(activeStart, activeEnd) + 1);
+  const daysLeft = Math.max(1, diffDaysISO(todayIso, activeEnd) + 1);
+
+  const sumExpenseInRange = (startIso, endIso) => tx
+    .filter(t => t.jenis === 'keluar')
+    .filter(t => {
+      const d = String(t.tanggal || '').slice(0, 10);
+      return d >= startIso && d <= endIso;
+    })
+    .reduce((acc, t) => acc + Math.round(Number(t.nominal) || 0), 0);
+
+  const periodExpense = sumExpenseInRange(activeStart, activeEnd);
+  const remainingBudget = monthlyBudget - periodExpense;
+  const budgetPct = monthlyBudget > 0 ? Math.round((periodExpense / monthlyBudget) * 100) : 0;
   const safePerDay = Math.max(0, Math.floor(remainingBudget / daysLeft));
+  const dailyTarget = Math.max(1, Math.round(monthlyBudget / totalDays));
+  const todayExpense = sumExpenseInRange(todayIso, todayIso);
+  const savedToday = Math.max(0, dailyTarget - todayExpense);
+  const savedTodayPct = dailyTarget > 0 ? Math.round((savedToday / dailyTarget) * 100) : 0;
+  const isSavingToday = todayExpense < dailyTarget;
+
+  // Riwayat periode sebelumnya (maks 5 periode terakhir sebelum activeStart)
+  const pastPeriods = [];
+  let cursorEnd = addDaysISO(activeStart, -1);
+  for (let i = 0; i < 5; i++) {
+    const pStart = budgetTemplate === 'bulanan' && !(s.budget_mulai && s.budget_selesai)
+      ? (() => {
+          const dt = new Date(cursorEnd + 'T12:00:00+07:00');
+          return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-01`;
+        })()
+      : addDaysISO(cursorEnd, -(totalDays - 1));
+    const spent = sumExpenseInRange(pStart, cursorEnd);
+    const hasTxBefore = tx.some(t => String(t.tanggal || '').slice(0, 10) <= cursorEnd);
+    if (spent > 0 || hasTxBefore) {
+      pastPeriods.push({
+        start: pStart,
+        end: cursorEnd,
+        spent,
+        limit: monthlyBudget,
+        pct: monthlyBudget > 0 ? Math.round((spent / monthlyBudget) * 100) : 0,
+        saved: Math.max(0, monthlyBudget - spent)
+      });
+    }
+    cursorEnd = addDaysISO(pStart, -1);
+  }
 
   const uniqueDays = new Set(tx.map(t => String(t.tanggal).slice(0, 10))).size;
   let health = { ready: uniqueDays >= 14, days: uniqueDays, score: 0, label: 'Data belum cukup', breakdown: {} };
   if (health.ready) {
-    const dayRatio = todayDate.getDate() / lastDay;
+    const elapsedDays = Math.max(1, totalDays - daysLeft + 1);
+    const dayRatio = elapsedDays / totalDays;
     const expectedSpend = monthlyBudget * dayRatio;
-    const budgetScore = expectedSpend > 0 ? Math.min(40, Math.round(40 * Math.min(1, expectedSpend / Math.max(1, monthExpense)))) : 40;
+    const budgetScore = expectedSpend > 0 ? Math.min(40, Math.round(40 * Math.min(1, expectedSpend / Math.max(1, periodExpense)))) : 40;
     const savingsRate = monthIncome > 0 ? (monthIncome - monthExpense) / monthIncome : 0;
     const savingsScore = Math.min(30, Math.max(0, Math.round(30 * (savingsRate / 0.2))));
     const emergencyTarget = Math.max(1, monthExpense * 3);
@@ -285,7 +414,14 @@ function computeMetrics() {
     health = { ready: true, days: uniqueDays, score: total, label, breakdown: { budgetScore, savingsScore, emergencyScore, loggingScore } };
   }
 
-  return { saldo, accountBalances, savingsHistory, currentSavingsGrowth, monthIncome, monthExpense, monthlyBudget, remainingBudget, budgetPct, daysLeft, safePerDay, movedToInvest, health };
+  return {
+    saldo, accountBalances, savingsHistory, currentSavingsGrowth,
+    monthIncome, monthExpense,
+    monthlyBudget, budgetTemplate, activeStart, activeEnd, totalDays,
+    periodExpense, remainingBudget, budgetPct, daysLeft, safePerDay,
+    dailyTarget, todayExpense, savedToday, savedTodayPct, isSavingToday,
+    pastPeriods, movedToInvest, health
+  };
 }
 
 /* ================= API & ANTREAN OFFLINE ================= */
@@ -527,7 +663,7 @@ window.saveTxModal = async function (e) {
   const tx = {
     id: existingId || (crypto.randomUUID ? crypto.randomUUID() : 'tx_' + Date.now()),
     jenis: f.jenis.value,
-    nominal: Math.round(Number(f.nominal.value) || 0),
+    nominal: parseRupiahInput(f.nominal.value),
     category_id: f.category_id.value,
     rekening: f.rekening ? f.rekening.value : 'rek_gaji',
     tujuan_rekening: '',
@@ -552,7 +688,7 @@ window.saveTransferModal = async function (e) {
   const f = e.target;
   const dari = f.dari.value;
   const ke = f.ke.value;
-  const nominal = Math.round(Number(f.nominal.value) || 0);
+  const nominal = parseRupiahInput(f.nominal.value);
   if (dari === ke) return alert('Rekening asal dan tujuan tidak boleh sama.');
   if (nominal <= 0) return alert('Nominal harus lebih dari 0.');
   const tx = {
@@ -579,41 +715,116 @@ window.deleteTx = async function (id) {
   await mutateServer('deleteTransaction', { id });
 };
 
+window.saveCategoryModal = async function (e) {
+  e.preventDefault();
+  const f = e.target;
+  const nama = f.nama.value.trim();
+  if (!nama) return;
+  const cat = {
+    id: 'cat_custom_' + Date.now(),
+    nama,
+    jenis: f.jenis.value === 'masuk' ? 'masuk' : 'keluar',
+    ikon: f.ikon.value || 'label',
+    warna: '#0B6B4F'
+  };
+  if (!Array.isArray(state.data.categories)) state.data.categories = [];
+  state.data.categories.push(cat);
+  state.modal = state.modal?.data?.returnToTx ? { type: 'tx', data: { jenis: cat.jenis, category_id: cat.id } } : null;
+  render();
+  await mutateServer('addCategory', { payload: cat });
+};
+
+window.applyBudgetTemplate = function (tpl) {
+  const form = document.getElementById('budget-form');
+  if (!form) return;
+  form.budget_template.value = tpl;
+  const today = todayWIB(0);
+  const dt = new Date(today + 'T12:00:00+07:00');
+  const lastDay = new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate();
+  if (tpl === 'harian') {
+    form.budget_mulai.value = today;
+    form.budget_selesai.value = today;
+  } else if (tpl === 'mingguan') {
+    form.budget_mulai.value = today;
+    form.budget_selesai.value = addDaysISO(today, 6);
+  } else if (tpl === 'bulanan') {
+    const ym = today.slice(0, 7);
+    form.budget_mulai.value = `${ym}-01`;
+    form.budget_selesai.value = `${ym}-${String(lastDay).padStart(2, '0')}`;
+  }
+  document.querySelectorAll('[data-budget-tpl]').forEach(btn => {
+    const active = btn.getAttribute('data-budget-tpl') === tpl;
+    btn.className = `py-gutter-xs rounded-md font-label text-label-sm border ${active ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface-variant border-outline-variant'}`;
+  });
+};
+
 window.saveBudgetModal = async function (e) {
   e.preventDefault();
-  const batas = Math.round(Number(e.target.batas_bulanan.value) || 0);
-  if (batas <= 0) return;
-  state.data.settings.batas_bulanan = batas;
+  const f = e.target;
+  const batas = parseRupiahInput(f.batas_periode.value);
+  if (batas <= 0) return alert('Batas anggaran harus lebih dari 0.');
+  const tpl = f.budget_template.value || 'bulanan';
+  let mulai = f.budget_mulai.value || todayWIB(0);
+  let selesai = f.budget_selesai.value || mulai;
+  if (selesai < mulai) selesai = mulai;
+  const updates = {
+    budget_template: tpl,
+    batas_periode: batas,
+    batas_bulanan: batas,
+    budget_mulai: tpl === 'bulanan' && mulai.endsWith('-01') ? '' : mulai,
+    budget_selesai: tpl === 'bulanan' && mulai.endsWith('-01') ? '' : selesai
+  };
+  Object.assign(state.data.settings, updates);
   state.modal = null;
   render();
-  await mutateServer('saveSettings', { payload: { batas_bulanan: batas } });
+  await mutateServer('saveSettings', { payload: updates });
 };
 
 window.saveGoalModal = async function (e) {
   e.preventDefault();
   const f = e.target;
+  const existingId = f.goal_id ? f.goal_id.value : '';
   const goal = {
-    id: 'goal_' + Date.now(),
+    id: existingId || ('goal_' + Date.now()),
     nama: f.nama.value.trim(),
-    target: Math.round(Number(f.target.value) || 0),
-    terkumpul: Math.round(Number(f.terkumpul.value) || 0),
+    target: parseRupiahInput(f.target.value),
+    terkumpul: parseRupiahInput(f.terkumpul.value),
     tanggal_tujuan: f.tanggal_tujuan.value
   };
-  if (!goal.nama || goal.target <= 0) return;
-  state.data.goals.push(goal);
+  if (!goal.nama || goal.target <= 0) return alert('Nama dan nominal target harus diisi.');
+  if (existingId) {
+    const idx = state.data.goals.findIndex(x => String(x.id) === String(existingId));
+    if (idx !== -1) state.data.goals[idx] = goal;
+  } else {
+    state.data.goals.push(goal);
+  }
   state.modal = null;
   render();
-  await mutateServer('addGoal', { payload: goal });
+  await mutateServer(existingId ? 'updateGoal' : 'addGoal', { payload: goal });
 };
 
-window.depositGoalPrompt = async function (id, nama) {
-  const raw = prompt(`Setor berapa Rupiah ke target "${nama}"?`, '250000');
-  const nominal = Math.round(Number(raw) || 0);
-  if (nominal <= 0) return;
+window.saveGoalAdjustModal = async function (e) {
+  e.preventDefault();
+  const f = e.target;
+  const id = f.goal_id.value;
+  const mode = f.mode.value;
+  const nominal = parseRupiahInput(f.nominal.value);
+  if (nominal <= 0) return alert('Nominal harus lebih dari 0.');
   const g = state.data.goals.find(x => String(x.id) === String(id));
-  if (g) g.terkumpul = Number(g.terkumpul || 0) + nominal;
+  if (g) {
+    const cur = Number(g.terkumpul || 0);
+    g.terkumpul = mode === 'withdraw' ? Math.max(0, cur - nominal) : cur + nominal;
+  }
+  state.modal = null;
   render();
-  await mutateServer('depositGoal', { id, nominal });
+  await mutateServer(mode === 'withdraw' ? 'withdrawGoal' : 'depositGoal', { id, nominal });
+};
+
+window.deleteGoal = async function (id, nama) {
+  if (!confirm(`Hapus target "${nama}"?`)) return;
+  state.data.goals = (state.data.goals || []).filter(g => String(g.id) !== String(id));
+  render();
+  await mutateServer('deleteGoal', { id });
 };
 
 window.toggleBill = async function (id, nextLunas) {
@@ -629,12 +840,12 @@ window.saveBillModal = async function (e) {
   const bill = {
     id: 'bill_' + Date.now(),
     nama: f.nama.value.trim(),
-    nominal: Math.round(Number(f.nominal.value) || 0),
+    nominal: parseRupiahInput(f.nominal.value),
     jatuh_tempo: f.jatuh_tempo.value,
     pengulangan: 'bulanan',
     lunas: false
   };
-  if (!bill.nama || bill.nominal <= 0) return;
+  if (!bill.nama || bill.nominal <= 0) return alert('Nama dan nominal tagihan harus diisi.');
   state.data.bills.push(bill);
   state.modal = null;
   render();
@@ -649,9 +860,9 @@ window.saveInvestModal = async function (e) {
     nama: f.nama.value.trim(),
     jenis: f.jenis.value,
     tanggal: todayWIB(0),
-    nilai: Math.round(Number(f.nilai.value) || 0)
+    nilai: parseRupiahInput(f.nilai.value)
   };
-  if (!inv.nama || inv.nilai < 0) return;
+  if (!inv.nama || inv.nilai < 0) return alert('Nama aset harus diisi.');
   state.data.investments.push(inv);
   state.modal = null;
   render();
@@ -814,12 +1025,24 @@ function render() {
           `).join('')}
         </section>
 
-        <section class="bg-secondary-container text-on-secondary-container rounded-xl p-gutter-lg flex items-center justify-between">
-          <div>
-            <span class="text-label-sm block">Aman belanja hari ini</span>
-            <strong class="font-headline text-headline-md tabular-nums">${formatRp(m.safePerDay)}</strong>
+        <section class="bg-secondary-container text-on-secondary-container rounded-xl p-gutter-lg flex flex-col gap-gutter-sm">
+          <div class="flex items-center justify-between">
+            <div>
+              <span class="text-label-sm block">Aman belanja hari ini · <span class="capitalize">${esc(m.budgetTemplate)}</span></span>
+              <strong class="font-headline text-headline-md tabular-nums">${formatRp(m.safePerDay)}</strong>
+            </div>
+            <span class="text-label-sm bg-surface-card px-gutter-md py-gutter-xs rounded-full text-primary">${m.daysLeft} hari tersisa</span>
           </div>
-          <span class="text-label-sm bg-surface-card px-gutter-md py-gutter-xs rounded-full text-primary">${m.daysLeft} hari tersisa</span>
+          ${m.isSavingToday ? `
+            <div class="pt-gutter-xs border-t border-primary/15 text-label-sm text-primary flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-[16px]">celebration</span>
+              <span>Hemat <strong>${formatRp(m.savedToday)} (${m.savedTodayPct}%)</strong> hari ini dari target ${formatRp(m.dailyTarget)}/hari. Pertahankan!</span>
+            </div>
+          ` : `
+            <div class="pt-gutter-xs border-t border-primary/15 text-label-sm text-on-surface-variant">
+              <span>Pengeluaran hari ini ${formatRp(m.todayExpense)} dari target ${formatRp(m.dailyTarget)}/hari.</span>
+            </div>
+          `}
         </section>
 
         <section class="grid grid-cols-4 gap-gutter-sm text-center">
@@ -980,39 +1203,71 @@ function render() {
       }));
     }
   } else if (state.route === 'anggaran') {
-    const outMonth = state.data.transactions.filter(t => t.jenis === 'keluar' && String(t.tanggal).startsWith(todayWIB(0).slice(0, 7)));
+    const outPeriod = state.data.transactions.filter(t => {
+      const d = String(t.tanggal || '').slice(0, 10);
+      return t.jenis === 'keluar' && d >= m.activeStart && d <= m.activeEnd;
+    });
     const byCat = {};
-    outMonth.forEach(t => { byCat[t.category_id] = (byCat[t.category_id] || 0) + Number(t.nominal || 0); });
+    outPeriod.forEach(t => { byCat[t.category_id] = (byCat[t.category_id] || 0) + Number(t.nominal || 0); });
     const entries = Object.entries(byCat);
 
     root.innerHTML = `
       <header class="px-page-margin pt-gutter-xl pb-gutter-md flex items-center justify-between">
-        <h1 class="font-headline text-headline-lg">Anggaran</h1>
+        <div>
+          <h1 class="font-headline text-headline-lg">Anggaran</h1>
+          <span class="text-label-sm text-on-surface-variant capitalize">${esc(m.budgetTemplate)} · ${formatDateID(m.activeStart)} – ${formatDateID(m.activeEnd)}</span>
+        </div>
         <button type="button" onclick='openModal("budget")' class="bg-secondary-container text-on-secondary-container px-gutter-md py-gutter-sm rounded-md font-label text-label-sm">Atur batas</button>
       </header>
       <div class="px-page-margin flex flex-col gap-gutter-lg">
+        ${m.isSavingToday ? `
+          <div class="p-gutter-lg rounded-xl bg-income-container text-income flex items-center gap-gutter-md">
+            <span class="material-symbols-outlined">celebration</span>
+            <span class="text-label-md">Keren! Hari ini kamu hemat <strong>${formatRp(m.savedToday)} (${m.savedTodayPct}%)</strong> dari target harian ${formatRp(m.dailyTarget)}.</span>
+          </div>` : ''}
         ${m.budgetPct >= 80 ? `
           <div class="p-gutter-lg rounded-xl ${m.budgetPct >= 100 ? 'bg-error-container text-on-error-container' : 'bg-warning-container text-on-warning-container'} flex items-center gap-gutter-md">
             <span class="material-symbols-outlined">warning</span>
-            <span class="text-label-md">${m.budgetPct >= 100 ? 'Anggaran bulanan sudah terlampaui!' : 'Pemakaian anggaran sudah mencapai ' + m.budgetPct + '%.'}</span>
+            <span class="text-label-md">${m.budgetPct >= 100 ? 'Anggaran periode ini sudah terlampaui!' : 'Pemakaian anggaran sudah mencapai ' + m.budgetPct + '%.'}</span>
           </div>` : ''}
         <section class="bg-surface-card rounded-xl border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
           <div class="flex justify-between items-baseline">
-            <span class="text-label-lg text-on-surface-variant">Batas bulan ini</span>
+            <span class="text-label-lg text-on-surface-variant">Batas periode aktif</span>
             <span class="font-headline text-headline-md tabular-nums">${formatRp(m.monthlyBudget)}</span>
           </div>
           <div class="w-full h-3 rounded-full bg-surface-container-low overflow-hidden">
             <div class="h-full rounded-full ${m.budgetPct >= 100 ? 'bg-error' : (m.budgetPct >= 80 ? 'bg-warning' : 'bg-primary')}" style="width:${Math.min(100, m.budgetPct)}%"></div>
           </div>
           <div class="flex justify-between text-label-sm text-on-surface-variant">
-            <span>Terpakai: <strong class="text-on-surface">${formatRp(m.monthExpense)}</strong></span>
+            <span>Terpakai: <strong class="text-on-surface">${formatRp(m.periodExpense)}</strong></span>
             <span>Sisa: <strong class="text-primary">${formatRp(m.remainingBudget)}</strong></span>
+          </div>
+          <div class="pt-gutter-xs border-t border-outline-variant flex justify-between text-label-sm text-on-surface-variant">
+            <span>Aman belanja hari ini: <strong class="text-primary">${formatRp(m.safePerDay)}</strong></span>
+            <span>${m.daysLeft} hari tersisa</span>
           </div>
         </section>
         <section class="bg-surface-card rounded-xl border border-outline-variant p-gutter-xl">
           <h2 class="font-headline text-headline-md mb-gutter-md">Sebaran kategori</h2>
-          <div class="h-52"><canvas id="chart-anggaran"></canvas></div>
+          ${entries.length ? `<div class="h-52"><canvas id="chart-anggaran"></canvas></div>` : `<p class="text-body-md text-on-surface-variant text-center py-gutter-lg">Belum ada pengeluaran di periode ini.</p>`}
         </section>
+        ${m.pastPeriods.length ? `
+          <section class="bg-surface-card rounded-xl border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <h2 class="font-headline text-headline-md">Riwayat periode sebelumnya</h2>
+            <div class="divide-y divide-outline-variant">
+              ${m.pastPeriods.map(p => `
+                <div class="py-gutter-sm flex items-center justify-between gap-gutter-md">
+                  <div>
+                    <div class="font-title text-title-sm">${formatDateID(p.start)} – ${formatDateID(p.end)}</div>
+                    <div class="text-label-sm text-on-surface-variant">Terpakai ${formatRp(p.spent)} (${p.pct}%)</div>
+                  </div>
+                  <span class="px-gutter-sm py-gutter-xs rounded-full text-label-sm font-label ${p.spent <= p.limit ? 'bg-income-container text-income' : 'bg-error-container text-error'}">
+                    ${p.spent <= p.limit ? `Hemat ${formatRp(p.saved)}` : `Lebih ${formatRp(p.spent - p.limit)}`}
+                  </span>
+                </div>
+              `).join('')}
+            </div>
+          </section>` : ''}
       </div>`;
 
     const ctx = document.getElementById('chart-anggaran');
@@ -1038,14 +1293,25 @@ function render() {
         </div>
         ${(state.data.goals || []).map(g => {
           const pct = g.target > 0 ? Math.min(100, Math.round((Number(g.terkumpul || 0) / Number(g.target)) * 100)) : 0;
+          const gJson = JSON.stringify(g).replace(/'/g, '&apos;');
           return `
             <div class="bg-surface-card rounded-xl border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
-              <div class="flex justify-between items-start">
-                <div><h2 class="font-title text-title-md">${esc(g.nama)}</h2><span class="text-label-sm text-on-surface-variant">Target: ${esc(g.tanggal_tujuan || '-')}</span></div>
-                <button type="button" onclick="depositGoalPrompt('${esc(g.id)}','${esc(g.nama)}')" class="bg-secondary-container text-on-secondary-container px-gutter-md py-gutter-xs rounded-md font-label text-label-sm">+ Setor</button>
+              <div class="flex justify-between items-start gap-gutter-sm">
+                <div class="min-w-0">
+                  <h2 class="font-title text-title-md truncate">${esc(g.nama)}</h2>
+                  <span class="text-label-sm text-on-surface-variant">Target: ${esc(g.tanggal_tujuan || '-')}</span>
+                </div>
+                <div class="flex items-center gap-gutter-xs shrink-0">
+                  <button type="button" onclick='openModal("goal", ${gJson})' aria-label="Sunting" class="w-8 h-8 rounded-full hover:bg-surface-container-low flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">edit</span></button>
+                  <button type="button" onclick="deleteGoal('${esc(g.id)}','${esc(g.nama)}')" aria-label="Hapus" class="w-8 h-8 rounded-full hover:bg-error-container flex items-center justify-center text-error"><span class="material-symbols-outlined text-[18px]">delete</span></button>
+                </div>
               </div>
               <div class="w-full h-2.5 rounded-full bg-surface-container-low overflow-hidden"><div class="h-full bg-primary rounded-full" style="width:${pct}%"></div></div>
               <div class="flex justify-between text-label-sm"><span class="text-primary font-label">${formatRp(g.terkumpul)} (${pct}%)</span><span class="text-on-surface-variant">${formatRp(g.target)}</span></div>
+              <div class="grid grid-cols-2 gap-gutter-sm pt-gutter-xs border-t border-outline-variant">
+                <button type="button" onclick='openModal("goalAdjust", {id:"${esc(g.id)}", nama:"${esc(g.nama)}", mode:"deposit"})' class="bg-secondary-container text-on-secondary-container py-gutter-xs rounded-md font-label text-label-sm">+ Setor</button>
+                <button type="button" onclick='openModal("goalAdjust", {id:"${esc(g.id)}", nama:"${esc(g.nama)}", mode:"withdraw"})' class="bg-surface-container-low text-on-surface py-gutter-xs rounded-md font-label text-label-sm border border-outline-variant">- Pakai Dana</button>
+              </div>
             </div>`;
         }).join('') || '<div class="bg-surface-card rounded-xl border border-outline-variant p-gutter-xl text-center text-on-surface-variant">Belum ada target tabungan. Tekan "+ Target" untuk membuat.</div>'}
       </div>`;
@@ -1185,6 +1451,7 @@ function renderModalContent(modal, metrics) {
     const d = modal.data || {};
     const jenis = d.jenis || 'keluar';
     const rek = d.rekening || 'rek_gaji';
+    const cats = getAllCategories().filter(c => c.id !== 'cat_transfer');
     return `${wrapStart}${header(d.id ? 'Edit transaksi' : 'Tambah transaksi')}
       <form onsubmit="saveTxModal(event)" class="flex flex-col gap-gutter-md">
         <input type="hidden" name="tx_id" value="${esc(d.id || '')}">
@@ -1198,15 +1465,45 @@ function renderModalContent(modal, metrics) {
             ${ACCOUNTS.map(a => `<option value="${a.id}" ${rek === a.id ? 'selected' : ''}>${a.nama}</option>`).join('')}
           </select>
         </label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="number" required min="1" value="${esc(d.nominal || '')}" placeholder="15000" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Kategori</span>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required value="${esc(formatInputDigits(d.nominal || ''))}" placeholder="15.000" class="rounded-md border-outline-variant"></label>
+        <div class="flex flex-col gap-gutter-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-label text-label-sm">Kategori</span>
+            <button type="button" onclick='openModal("category", {returnToTx:true})' class="text-label-sm font-label text-primary">+ Kategori baru</button>
+          </div>
           <select name="category_id" class="rounded-md border-outline-variant">
-            ${CATEGORIES.filter(c => c.id !== 'cat_transfer').map(c => `<option value="${c.id}" ${d.category_id === c.id ? 'selected' : ''}>${c.nama}</option>`).join('')}
+            ${cats.map(c => `<option value="${c.id}" ${d.category_id === c.id ? 'selected' : ''}>${esc(c.nama)} (${c.jenis === 'masuk' ? 'Masuk' : 'Keluar'})</option>`).join('')}
           </select>
-        </label>
+        </div>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal</span><input name="tanggal" type="date" value="${esc(String(d.tanggal || todayWIB(0)).slice(0, 10))}" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Catatan</span><input name="catatan" type="text" value="${esc(d.catatan || '')}" placeholder="Makan siang" class="rounded-md border-outline-variant"></label>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan</button>
+      </form></div>`;
+  }
+  if (modal.type === 'category') {
+    const iconOpts = [
+      { id: 'label', label: 'Umum' },
+      { id: 'coffee', label: 'Kopi / Jajan' },
+      { id: 'school', label: 'Pendidikan' },
+      { id: 'home', label: 'Rumah' },
+      { id: 'pets', label: 'Peliharaan' },
+      { id: 'sports_esports', label: 'Hiburan' },
+      { id: 'redeem', label: 'Hadiah' },
+      { id: 'work', label: 'Kerja / Bisnis' }
+    ];
+    return `${wrapStart}${header('Tambah kategori baru')}
+      <form onsubmit="saveCategoryModal(event)" class="flex flex-col gap-gutter-md">
+        <div class="grid grid-cols-2 gap-gutter-sm">
+          <label class="flex items-center gap-gutter-xs p-gutter-md rounded-md border border-outline-variant"><input type="radio" name="jenis" value="keluar" checked><span>Pengeluaran</span></label>
+          <label class="flex items-center gap-gutter-xs p-gutter-md rounded-md border border-outline-variant"><input type="radio" name="jenis" value="masuk"><span>Pemasukan</span></label>
+        </div>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nama kategori</span><input name="nama" type="text" required placeholder="Contoh: Kopi, Cicilan, Freelance" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Ikon</span>
+          <select name="ikon" class="rounded-md border-outline-variant">
+            ${iconOpts.map(o => `<option value="${o.id}">${o.label}</option>`).join('')}
+          </select>
+        </label>
+        <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan kategori</button>
       </form></div>`;
   }
   if (modal.type === 'transfer') {
@@ -1222,34 +1519,62 @@ function renderModalContent(modal, metrics) {
             ${ACCOUNTS.map(a => `<option value="${a.id}" ${a.id === 'rek_tabungan' ? 'selected' : ''}>${a.nama}</option>`).join('')}
           </select>
         </label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="number" required min="1" placeholder="500000" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required placeholder="500.000" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal</span><input name="tanggal" type="date" value="${todayWIB(0)}" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Catatan (opsional)</span><input name="catatan" type="text" placeholder="Sisihkan tabungan bulan ini" class="rounded-md border-outline-variant"></label>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Pindahkan Dana</button>
       </form></div>`;
   }
   if (modal.type === 'budget') {
-    return `${wrapStart}${header('Atur batas bulanan')}
-      <form onsubmit="saveBudgetModal(event)" class="flex flex-col gap-gutter-md">
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Batas pengeluaran bulanan (Rp)</span><input name="batas_bulanan" type="number" required value="${metrics.monthlyBudget}" class="rounded-md border-outline-variant"></label>
+    const tpl = metrics.budgetTemplate || 'bulanan';
+    return `${wrapStart}${header('Atur batas & periode anggaran')}
+      <form id="budget-form" onsubmit="saveBudgetModal(event)" class="flex flex-col gap-gutter-md">
+        <input type="hidden" name="budget_template" value="${esc(tpl)}">
+        <div class="flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-sm">Template periode</span>
+          <div class="grid grid-cols-4 gap-gutter-xs">
+            ${['harian', 'mingguan', 'bulanan', 'kustom'].map(t => `
+              <button type="button" data-budget-tpl="${t}" onclick="applyBudgetTemplate('${t}')" class="py-gutter-xs rounded-md font-label text-label-sm border capitalize ${tpl === t ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface-variant border-outline-variant'}">${t}</button>
+            `).join('')}
+          </div>
+        </div>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Batas pengeluaran periode ini (Rp)</span><input name="batas_periode" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required value="${esc(formatInputDigits(metrics.monthlyBudget))}" placeholder="1.000.000" class="rounded-md border-outline-variant"></label>
+        <div class="grid grid-cols-2 gap-gutter-sm">
+          <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Dari tanggal</span><input name="budget_mulai" type="date" value="${esc(metrics.activeStart)}" class="rounded-md border-outline-variant"></label>
+          <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Sampai tanggal</span><input name="budget_selesai" type="date" value="${esc(metrics.activeEnd)}" class="rounded-md border-outline-variant"></label>
+        </div>
+        <p class="text-label-sm text-on-surface-variant">Saat periode berakhir, riwayat otomatis turun ke bawah dan periode baru dimulai dengan batas yang sama kecuali Anda ubah.</p>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan batas</button>
       </form></div>`;
   }
   if (modal.type === 'goal') {
-    return `${wrapStart}${header('Tambah target tabungan')}
+    const g = modal.data || {};
+    return `${wrapStart}${header(g.id ? 'Sunting target tabungan' : 'Tambah target tabungan')}
       <form onsubmit="saveGoalModal(event)" class="flex flex-col gap-gutter-md">
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nama target</span><input name="nama" type="text" required placeholder="Dana Darurat" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal target (Rp)</span><input name="target" type="number" required placeholder="10000000" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Sudah terkumpul (Rp)</span><input name="terkumpul" type="number" value="0" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal tujuan</span><input name="tanggal_tujuan" type="date" class="rounded-md border-outline-variant"></label>
-        <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan target</button>
+        <input type="hidden" name="goal_id" value="${esc(g.id || '')}">
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nama target</span><input name="nama" type="text" required value="${esc(g.nama || '')}" placeholder="Dana Darurat" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal target (Rp)</span><input name="target" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required value="${esc(formatInputDigits(g.target || ''))}" placeholder="10.000.000" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Sudah terkumpul (Rp)</span><input name="terkumpul" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" value="${esc(formatInputDigits(g.terkumpul != null ? g.terkumpul : 0))}" placeholder="0" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal tujuan</span><input name="tanggal_tujuan" type="date" value="${esc(String(g.tanggal_tujuan || '').slice(0, 10))}" class="rounded-md border-outline-variant"></label>
+        <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">${g.id ? 'Simpan perubahan' : 'Simpan target'}</button>
+      </form></div>`;
+  }
+  if (modal.type === 'goalAdjust') {
+    const d = modal.data || {};
+    const isWithdraw = d.mode === 'withdraw';
+    return `${wrapStart}${header(isWithdraw ? `Pakai dana: ${esc(d.nama)}` : `Setor ke: ${esc(d.nama)}`)}
+      <form onsubmit="saveGoalAdjustModal(event)" class="flex flex-col gap-gutter-md">
+        <input type="hidden" name="goal_id" value="${esc(d.id || '')}">
+        <input type="hidden" name="mode" value="${esc(d.mode || 'deposit')}">
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">${isWithdraw ? 'Nominal dana terpakai / ditarik (Rp)' : 'Nominal setoran (Rp)'}</span><input name="nominal" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required placeholder="250.000" class="rounded-md border-outline-variant"></label>
+        <button type="submit" class="w-full ${isWithdraw ? 'bg-error text-on-error' : 'bg-primary text-on-primary'} py-gutter-md rounded-md font-label text-label-lg">${isWithdraw ? 'Kurangi dana target' : 'Tambah setoran'}</button>
       </form></div>`;
   }
   if (modal.type === 'bill') {
     return `${wrapStart}${header('Tambah tagihan')}
       <form onsubmit="saveBillModal(event)" class="flex flex-col gap-gutter-md">
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nama tagihan</span><input name="nama" type="text" required placeholder="Internet & WiFi" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="number" required placeholder="350000" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required placeholder="350.000" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal jatuh tempo</span><input name="jatuh_tempo" type="date" required value="${todayWIB(3)}" class="rounded-md border-outline-variant"></label>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan tagihan</button>
       </form></div>`;
@@ -1259,7 +1584,7 @@ function renderModalContent(modal, metrics) {
       <form onsubmit="saveInvestModal(event)" class="flex flex-col gap-gutter-md">
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nama aset</span><input name="nama" type="text" required placeholder="Reksa Dana Pasar Uang" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Jenis</span><input name="jenis" type="text" required placeholder="Reksa Dana / Emas / Saham" class="rounded-md border-outline-variant"></label>
-        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nilai saat ini (Rp)</span><input name="nilai" type="number" required placeholder="5000000" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nilai saat ini (Rp)</span><input name="nilai" type="text" inputmode="numeric" oninput="formatRupiahInput(this)" required placeholder="5.000.000" class="rounded-md border-outline-variant"></label>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan nilai</button>
       </form></div>`;
   }
