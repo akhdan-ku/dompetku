@@ -22,8 +22,19 @@ const CATEGORIES = [
   { id: 'cat_belanja', nama: 'Belanja', jenis: 'keluar', ikon: 'shopping_bag', bg: 'bg-cat-shopping-bg', fg: 'text-cat-shopping-fg', hex: '#7E22CE' },
   { id: 'cat_kesehatan', nama: 'Kesehatan', jenis: 'keluar', ikon: 'favorite', bg: 'bg-cat-health-bg', fg: 'text-cat-health-fg', hex: '#15803D' },
   { id: 'cat_lainnya', nama: 'Lainnya', jenis: 'keluar', ikon: 'category', bg: 'bg-cat-other-bg', fg: 'text-cat-other-fg', hex: '#475569' },
-  { id: 'cat_gaji', nama: 'Gaji & Masuk', jenis: 'masuk', ikon: 'payments', bg: 'bg-income-container', fg: 'text-income', hex: '#0B6B4F' }
+  { id: 'cat_gaji', nama: 'Gaji & Masuk', jenis: 'masuk', ikon: 'payments', bg: 'bg-income-container', fg: 'text-income', hex: '#0B6B4F' },
+  { id: 'cat_transfer', nama: 'Pindah Dana', jenis: 'transfer', ikon: 'swap_horiz', bg: 'bg-secondary-container', fg: 'text-primary', hex: '#0B6B4F' }
 ];
+
+const ACCOUNTS = [
+  { id: 'rek_gaji', nama: 'Rekening Gaji (Kebutuhan)', pendek: 'Gaji', ikon: 'account_balance' },
+  { id: 'rek_tabungan', nama: 'Rekening Tabungan', pendek: 'Tabungan', ikon: 'savings' },
+  { id: 'rek_cash', nama: 'Cash (Tunai)', pendek: 'Cash', ikon: 'payments' }
+];
+
+function getAccount(id) {
+  return ACCOUNTS.find(a => a.id === id) || ACCOUNTS[0];
+}
 
 const state = {
   route: 'masuk',
@@ -170,7 +181,9 @@ function parseQuickInput(raw) {
     jenis,
     nominal,
     category_id,
-    catatan
+    catatan,
+    rekening: 'rek_gaji',
+    tujuan_rekening: ''
   };
 }
 
@@ -185,21 +198,64 @@ function computeMetrics() {
   let expenseAll = 0;
   let monthIncome = 0;
   let monthExpense = 0;
+  const accountBalances = { rek_gaji: opening, rek_tabungan: 0, rek_cash: 0 };
 
   tx.forEach(t => {
     const val = Math.round(Number(t.nominal) || 0);
+    const rek = t.rekening && accountBalances[t.rekening] !== undefined ? t.rekening : 'rek_gaji';
     if (t.jenis === 'masuk') {
       incomeAll += val;
+      accountBalances[rek] += val;
       if (String(t.tanggal).startsWith(monthPrefix)) monthIncome += val;
+    } else if (t.jenis === 'transfer') {
+      const tujuan = t.tujuan_rekening && accountBalances[t.tujuan_rekening] !== undefined ? t.tujuan_rekening : 'rek_tabungan';
+      accountBalances[rek] -= val;
+      accountBalances[tujuan] += val;
     } else {
       expenseAll += val;
+      accountBalances[rek] -= val;
       if (String(t.tanggal).startsWith(monthPrefix)) monthExpense += val;
     }
   });
 
   const movedToGoals = (state.data.goals || []).reduce((s, g) => s + Number(g.terkumpul || 0), 0);
   const movedToInvest = (state.data.investments || []).reduce((s, i) => s + Number(i.nilai || 0), 0);
-  const saldo = opening + incomeAll - expenseAll - movedToGoals;
+  accountBalances.rek_gaji -= movedToGoals;
+  const saldo = accountBalances.rek_gaji + accountBalances.rek_tabungan + accountBalances.rek_cash;
+
+  // Hitung perkembangan tabungan per bulan & persentase pertumbuhan
+  const monthlySavDelta = {};
+  tx.forEach(t => {
+    const val = Math.round(Number(t.nominal) || 0);
+    const mKey = String(t.tanggal || '').slice(0, 7);
+    if (!mKey) return;
+    if (!monthlySavDelta[mKey]) monthlySavDelta[mKey] = 0;
+    const rek = t.rekening || 'rek_gaji';
+    if (t.jenis === 'masuk' && rek === 'rek_tabungan') monthlySavDelta[mKey] += val;
+    else if (t.jenis === 'keluar' && rek === 'rek_tabungan') monthlySavDelta[mKey] -= val;
+    else if (t.jenis === 'transfer') {
+      if (t.tujuan_rekening === 'rek_tabungan') monthlySavDelta[mKey] += val;
+      if (rek === 'rek_tabungan') monthlySavDelta[mKey] -= val;
+    }
+  });
+  if (!monthlySavDelta[monthPrefix]) monthlySavDelta[monthPrefix] = 0;
+
+  const sortedMonths = Object.keys(monthlySavDelta).sort();
+  let runningSav = 0;
+  const savingsHistory = sortedMonths.map((mKey, idx) => {
+    const prevBal = runningSav;
+    runningSav += monthlySavDelta[mKey];
+    let growthPct = 0;
+    if (idx > 0 && prevBal > 0) {
+      growthPct = Math.round(((runningSav - prevBal) / prevBal) * 1000) / 10;
+    } else if (prevBal === 0 && runningSav > 0) {
+      growthPct = 100;
+    }
+    const [y, mo] = mKey.split('-');
+    const namaBulan = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'][Number(mo) - 1] || mo;
+    return { month: mKey, label: `${namaBulan} ${y.slice(2)}`, balance: runningSav, growthPct };
+  });
+  const currentSavingsGrowth = savingsHistory.length ? savingsHistory[savingsHistory.length - 1].growthPct : 0;
 
   const monthlyBudget = Number(state.data.settings?.batas_bulanan || 4500000);
   const remainingBudget = monthlyBudget - monthExpense;
@@ -229,7 +285,7 @@ function computeMetrics() {
     health = { ready: true, days: uniqueDays, score: total, label, breakdown: { budgetScore, savingsScore, emergencyScore, loggingScore } };
   }
 
-  return { saldo, monthIncome, monthExpense, monthlyBudget, remainingBudget, budgetPct, daysLeft, safePerDay, movedToInvest, health };
+  return { saldo, accountBalances, savingsHistory, currentSavingsGrowth, monthIncome, monthExpense, monthlyBudget, remainingBudget, budgetPct, daysLeft, safePerDay, movedToInvest, health };
 }
 
 /* ================= API & ANTREAN OFFLINE ================= */
@@ -473,6 +529,8 @@ window.saveTxModal = async function (e) {
     jenis: f.jenis.value,
     nominal: Math.round(Number(f.nominal.value) || 0),
     category_id: f.category_id.value,
+    rekening: f.rekening ? f.rekening.value : 'rek_gaji',
+    tujuan_rekening: '',
     tanggal: f.tanggal.value || todayWIB(0),
     jam: f.jam.value || nowTimeWIB(),
     catatan: f.catatan.value.trim() || getCat(f.category_id.value).nama
@@ -487,6 +545,31 @@ window.saveTxModal = async function (e) {
   state.modal = null;
   render();
   await mutateServer(existingId ? 'updateTransaction' : 'addTransaction', { payload: tx });
+};
+
+window.saveTransferModal = async function (e) {
+  e.preventDefault();
+  const f = e.target;
+  const dari = f.dari.value;
+  const ke = f.ke.value;
+  const nominal = Math.round(Number(f.nominal.value) || 0);
+  if (dari === ke) return alert('Rekening asal dan tujuan tidak boleh sama.');
+  if (nominal <= 0) return alert('Nominal harus lebih dari 0.');
+  const tx = {
+    id: crypto.randomUUID ? crypto.randomUUID() : 'trf_' + Date.now(),
+    jenis: 'transfer',
+    nominal,
+    category_id: 'cat_transfer',
+    rekening: dari,
+    tujuan_rekening: ke,
+    tanggal: f.tanggal.value || todayWIB(0),
+    jam: nowTimeWIB(),
+    catatan: f.catatan.value.trim() || `${getAccount(dari).pendek} → ${getAccount(ke).pendek}`
+  };
+  state.data.transactions.push(tx);
+  state.modal = null;
+  render();
+  await mutateServer('addTransaction', { payload: tx });
 };
 
 window.deleteTx = async function (id) {
@@ -589,8 +672,14 @@ function destroyCharts() {
 }
 
 function renderTxRow(t, showActions = false) {
-  const cat = getCat(t.category_id);
+  const isTransfer = t.jenis === 'transfer';
+  const cat = isTransfer ? getCat('cat_transfer') : getCat(t.category_id);
   const isMasuk = t.jenis === 'masuk';
+  const rekLabel = isTransfer
+    ? `${getAccount(t.rekening).pendek} → ${getAccount(t.tujuan_rekening).pendek}`
+    : getAccount(t.rekening).pendek;
+  const amountColor = isTransfer ? 'text-primary' : (isMasuk ? 'text-income' : 'text-expense');
+  const amountPrefix = isTransfer ? '' : (isMasuk ? '+' : '-');
   return `
     <div class="p-gutter-lg flex items-center justify-between gap-gutter-md">
       <div class="flex items-center gap-gutter-md min-w-0">
@@ -599,13 +688,13 @@ function renderTxRow(t, showActions = false) {
         </div>
         <div class="min-w-0">
           <div class="font-title text-title-md text-on-surface truncate">${esc(t.catatan || cat.nama)}</div>
-          <div class="text-label-sm text-on-surface-variant">${esc(cat.nama)} · ${esc(t.jam || '')}</div>
+          <div class="text-label-sm text-on-surface-variant">${esc(cat.nama)} · <span class="text-primary font-label">${esc(rekLabel)}</span> · ${esc(t.jam || '')}</div>
         </div>
       </div>
       <div class="flex items-center gap-gutter-sm shrink-0">
-        <span class="font-title text-title-md tabular-nums ${isMasuk ? 'text-income' : 'text-expense'}">${isMasuk ? '+' : '-'}${formatRp(t.nominal)}</span>
+        <span class="font-title text-title-md tabular-nums ${amountColor}">${amountPrefix}${formatRp(t.nominal)}</span>
         ${showActions ? `
-          <button type="button" onclick='openModal("tx", ${JSON.stringify(t).replace(/'/g, "&apos;")})' aria-label="Edit" class="w-8 h-8 rounded-full hover:bg-surface-container-low flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">edit</span></button>
+          ${!isTransfer ? `<button type="button" onclick='openModal("tx", ${JSON.stringify(t).replace(/'/g, "&apos;")})' aria-label="Edit" class="w-8 h-8 rounded-full hover:bg-surface-container-low flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">edit</span></button>` : ''}
           <button type="button" onclick="deleteTx('${esc(t.id)}')" aria-label="Hapus" class="w-8 h-8 rounded-full hover:bg-error-container flex items-center justify-center text-error"><span class="material-symbols-outlined text-[18px]">delete</span></button>
         ` : ''}
       </div>
@@ -713,6 +802,18 @@ function render() {
           </div>
         </section>
 
+        <section class="grid grid-cols-3 gap-gutter-sm">
+          ${ACCOUNTS.map(a => `
+            <div class="bg-surface-card border border-outline-variant rounded-xl p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs text-primary">
+                <span class="material-symbols-outlined text-[16px]">${a.ikon}</span>
+                <span class="font-label text-label-sm truncate">${a.pendek}</span>
+              </div>
+              <strong class="font-title text-title-md tabular-nums truncate">${state.hideBalance ? '••••' : formatRp(m.accountBalances[a.id])}</strong>
+            </div>
+          `).join('')}
+        </section>
+
         <section class="bg-secondary-container text-on-secondary-container rounded-xl p-gutter-lg flex items-center justify-between">
           <div>
             <span class="text-label-sm block">Aman belanja hari ini</span>
@@ -730,13 +831,13 @@ function render() {
             <span class="w-10 h-10 rounded-lg bg-income-container text-income flex items-center justify-center"><span class="material-symbols-outlined">arrow_downward</span></span>
             <span class="font-label text-label-sm">Masuk</span>
           </button>
+          <button type="button" onclick='openModal("transfer")' class="bg-surface-card border border-outline-variant rounded-xl p-gutter-md flex flex-col items-center gap-gutter-xs">
+            <span class="w-10 h-10 rounded-lg bg-secondary-container text-primary flex items-center justify-center"><span class="material-symbols-outlined">swap_horiz</span></span>
+            <span class="font-label text-label-sm">Pindah</span>
+          </button>
           <button type="button" onclick="navigate('tagihan')" class="bg-surface-card border border-outline-variant rounded-xl p-gutter-md flex flex-col items-center gap-gutter-xs">
             <span class="w-10 h-10 rounded-lg bg-cat-bill-bg text-cat-bill-fg flex items-center justify-center"><span class="material-symbols-outlined">receipt_long</span></span>
             <span class="font-label text-label-sm">Tagihan</span>
-          </button>
-          <button type="button" onclick="navigate('transaksi')" class="bg-surface-card border border-outline-variant rounded-xl p-gutter-md flex flex-col items-center gap-gutter-xs">
-            <span class="w-10 h-10 rounded-lg bg-surface-container-low text-on-surface flex items-center justify-center"><span class="material-symbols-outlined">list_alt</span></span>
-            <span class="font-label text-label-sm">Semua</span>
           </button>
         </section>
 
@@ -779,9 +880,9 @@ function render() {
         <button type="button" onclick='openModal("tx", {jenis:"keluar"})' class="bg-primary text-on-primary px-gutter-md py-gutter-sm rounded-md font-label text-label-sm">+ Tambah</button>
       </header>
       <div class="px-page-margin flex flex-col gap-gutter-md">
-        <div class="grid grid-cols-3 bg-surface-container-low p-gutter-xs rounded-full border border-outline-variant">
-          ${['semua', 'masuk', 'keluar'].map(tab => `
-            <button type="button" onclick="state.txFilter='${tab}';render()" class="py-gutter-sm rounded-full font-label text-label-lg capitalize ${state.txFilter === tab ? 'bg-primary text-on-primary' : 'text-on-surface-variant'}">${tab}</button>
+        <div class="grid grid-cols-4 bg-surface-container-low p-gutter-xs rounded-full border border-outline-variant">
+          ${['semua', 'masuk', 'keluar', 'transfer'].map(tab => `
+            <button type="button" onclick="state.txFilter='${tab}';render()" class="py-gutter-sm rounded-full font-label text-label-sm capitalize ${state.txFilter === tab ? 'bg-primary text-on-primary' : 'text-on-surface-variant'}">${tab}</button>
           `).join('')}
         </div>
         <input type="search" value="${esc(state.txSearch)}" oninput="state.txSearch=this.value;render()" placeholder="Cari catatan atau kategori..." class="w-full rounded-md border-outline-variant bg-surface-card text-body-md">
@@ -804,12 +905,23 @@ function render() {
       byCat[t.category_id] = (byCat[t.category_id] || 0) + v;
     });
     const topCats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+    const savGrowth = m.currentSavingsGrowth;
+    const savSign = savGrowth > 0 ? '+' : '';
 
     root.innerHTML = `
       <header class="px-page-margin pt-gutter-xl pb-gutter-md">
         <h1 class="font-headline text-headline-lg">Analitik</h1>
       </header>
       <div class="px-page-margin flex flex-col gap-gutter-lg">
+        <section class="bg-surface-card rounded-xl border border-outline-variant p-gutter-xl flex flex-col gap-gutter-sm">
+          <div class="flex items-center justify-between">
+            <span class="text-label-sm text-on-surface-variant">Perkembangan Rekening Tabungan</span>
+            <span class="px-gutter-md py-gutter-xs rounded-full font-label text-label-sm ${savGrowth >= 0 ? 'bg-income-container text-income' : 'bg-error-container text-error'}">${savSign}${savGrowth}% bulan ini</span>
+          </div>
+          <p class="font-display text-display-lg-mobile tabular-nums">${formatRp(m.accountBalances.rek_tabungan)}</p>
+          <div class="mt-gutter-md h-44"><canvas id="chart-tabungan"></canvas></div>
+        </section>
+
         <div class="grid grid-cols-3 bg-surface-container-low p-gutter-xs rounded-full border border-outline-variant">
           ${['minggu', 'bulan', 'tahun'].map(p => `
             <button type="button" onclick="state.analyticsPeriod='${p}';render()" class="py-gutter-sm rounded-full font-label text-label-lg capitalize ${state.analyticsPeriod === p ? 'bg-primary text-on-primary' : 'text-on-surface-variant'}">${p}</button>
@@ -836,6 +948,25 @@ function render() {
           }).join('') || '<p class="text-body-md text-on-surface-variant">Belum ada data pengeluaran.</p>'}
         </section>
       </div>`;
+
+    const ctxSav = document.getElementById('chart-tabungan');
+    if (ctxSav && window.Chart) {
+      activeCharts.push(new Chart(ctxSav, {
+        type: 'line',
+        data: {
+          labels: m.savingsHistory.map(h => h.label),
+          datasets: [{
+            label: 'Saldo Tabungan',
+            data: m.savingsHistory.map(h => h.balance),
+            borderColor: '#0B6B4F',
+            backgroundColor: 'rgba(11, 107, 79, 0.12)',
+            fill: true,
+            tension: 0.35
+          }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+      }));
+    }
 
     const ctx = document.getElementById('chart-analitik');
     if (ctx && window.Chart) {
@@ -1053,6 +1184,7 @@ function renderModalContent(modal, metrics) {
   if (modal.type === 'tx') {
     const d = modal.data || {};
     const jenis = d.jenis || 'keluar';
+    const rek = d.rekening || 'rek_gaji';
     return `${wrapStart}${header(d.id ? 'Edit transaksi' : 'Tambah transaksi')}
       <form onsubmit="saveTxModal(event)" class="flex flex-col gap-gutter-md">
         <input type="hidden" name="tx_id" value="${esc(d.id || '')}">
@@ -1061,15 +1193,39 @@ function renderModalContent(modal, metrics) {
           <label class="flex items-center gap-gutter-xs p-gutter-md rounded-md border border-outline-variant"><input type="radio" name="jenis" value="keluar" ${jenis === 'keluar' ? 'checked' : ''}><span>Keluar</span></label>
           <label class="flex items-center gap-gutter-xs p-gutter-md rounded-md border border-outline-variant"><input type="radio" name="jenis" value="masuk" ${jenis === 'masuk' ? 'checked' : ''}><span>Masuk</span></label>
         </div>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Rekening</span>
+          <select name="rekening" class="rounded-md border-outline-variant">
+            ${ACCOUNTS.map(a => `<option value="${a.id}" ${rek === a.id ? 'selected' : ''}>${a.nama}</option>`).join('')}
+          </select>
+        </label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="number" required min="1" value="${esc(d.nominal || '')}" placeholder="15000" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Kategori</span>
           <select name="category_id" class="rounded-md border-outline-variant">
-            ${CATEGORIES.map(c => `<option value="${c.id}" ${d.category_id === c.id ? 'selected' : ''}>${c.nama}</option>`).join('')}
+            ${CATEGORIES.filter(c => c.id !== 'cat_transfer').map(c => `<option value="${c.id}" ${d.category_id === c.id ? 'selected' : ''}>${c.nama}</option>`).join('')}
           </select>
         </label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal</span><input name="tanggal" type="date" value="${esc(String(d.tanggal || todayWIB(0)).slice(0, 10))}" class="rounded-md border-outline-variant"></label>
         <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Catatan</span><input name="catatan" type="text" value="${esc(d.catatan || '')}" placeholder="Makan siang" class="rounded-md border-outline-variant"></label>
         <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Simpan</button>
+      </form></div>`;
+  }
+  if (modal.type === 'transfer') {
+    return `${wrapStart}${header('Pindah Dana Antar Rekening')}
+      <form onsubmit="saveTransferModal(event)" class="flex flex-col gap-gutter-md">
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Dari Rekening</span>
+          <select name="dari" class="rounded-md border-outline-variant">
+            ${ACCOUNTS.map(a => `<option value="${a.id}" ${a.id === 'rek_gaji' ? 'selected' : ''}>${a.nama}</option>`).join('')}
+          </select>
+        </label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Ke Rekening</span>
+          <select name="ke" class="rounded-md border-outline-variant">
+            ${ACCOUNTS.map(a => `<option value="${a.id}" ${a.id === 'rek_tabungan' ? 'selected' : ''}>${a.nama}</option>`).join('')}
+          </select>
+        </label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Nominal (Rp)</span><input name="nominal" type="number" required min="1" placeholder="500000" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Tanggal</span><input name="tanggal" type="date" value="${todayWIB(0)}" class="rounded-md border-outline-variant"></label>
+        <label class="flex flex-col gap-gutter-xs"><span class="font-label text-label-sm">Catatan (opsional)</span><input name="catatan" type="text" placeholder="Sisihkan tabungan bulan ini" class="rounded-md border-outline-variant"></label>
+        <button type="submit" class="w-full bg-primary text-on-primary py-gutter-md rounded-md font-label text-label-lg">Pindahkan Dana</button>
       </form></div>`;
   }
   if (modal.type === 'budget') {
@@ -1137,4 +1293,3 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js');
   updateStatusBanner();
   render();
 })();
-
